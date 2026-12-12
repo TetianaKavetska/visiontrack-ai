@@ -1,9 +1,10 @@
-streamlit
-ultralytics
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.7.1+cpu
+torchvision==0.22.1+cpu
+streamlit>=1.49,<2
+ultralytics>=8.3,<9
 opencv-python-headless
 pandas
 numpy
-torch
-torchvision
 matplotlib
 lap

@@ -1,4 +1,9 @@
 import os
+import gc
+import traceback
+
+for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[var] = "1"
 import shutil
 import subprocess
 import tempfile
@@ -9,6 +14,10 @@ import pandas as pd
 import streamlit as st
 import torch
 from ultralytics import YOLO
+
+torch.set_num_threads(1)
+cv2.setNumThreads(1)
+
 
 st.set_page_config(page_title="VisionTrack AI | Аналіз трекінгу", page_icon="🎯", layout="wide")
 st.markdown("""
@@ -45,7 +54,6 @@ st.markdown("""
 device = "mps" if torch.backends.mps.is_available() else "cpu"
 
 
-@st.cache_resource
 def load_model(name):
     return YOLO(name)
 
@@ -87,11 +95,14 @@ with tab_demo:
         output_path = None
         converted_path = None
         writer = None
+        results = None
+        model = None
         capture = None
         try:
             suffix = os.path.splitext(uploaded_file.name)[1].lower() or ".mp4"
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(uploaded_file.getvalue())
+                uploaded_file.seek(0)
+                shutil.copyfileobj(uploaded_file, tmp, length=1024 * 1024)
                 input_path = tmp.name
 
             capture = cv2.VideoCapture(input_path)
@@ -120,14 +131,17 @@ with tab_demo:
             ids = set()
             start = time.perf_counter()
 
-            for r in model.track(
+            print("VisionTrack: starting demo inference", flush=True)
+            results = model.track(
                 input_path,
                 classes=[0],
                 tracker=tracker,
                 device=device,
                 stream=True,
                 verbose=False,
-            ):
+                imgsz=640,
+            )
+            for r in results:
                 annotated = r.plot()  # OpenCV: BGR
                 if writer is None:
                     height, width = annotated.shape[:2]
@@ -145,7 +159,11 @@ with tab_demo:
                 if r.boxes.id is not None:
                     ids.update(r.boxes.id.int().cpu().tolist())
 
-                frame_box.image(annotated[:, :, ::-1], width="stretch")
+                if n == 1 or n % 10 == 0 or n == expected_frames:
+                    preview = annotated
+                    if preview.shape[1] > 960:
+                        preview = cv2.resize(preview, (960, round(preview.shape[0] * 960 / preview.shape[1])))
+                    frame_box.image(preview[:, :, ::-1], width="stretch")
                 speed_ms = sum(float(r.speed.get(key, 0)) for key in ("preprocess", "inference", "postprocess"))
                 model_fps = 1000 / speed_ms if speed_ms > 0 else 0
                 elapsed = time.perf_counter() - start
@@ -160,6 +178,11 @@ with tab_demo:
                 if max_frames is not None and n >= max_frames:
                     break
 
+            results.close()
+            results = None
+            model = None
+            gc.collect()
+            print("VisionTrack: inference finished", flush=True)
             if writer is not None:
                 writer.release()
                 writer = None
@@ -176,7 +199,7 @@ with tab_demo:
                     converted_path = converted.name
                 command = [
                     "ffmpeg", "-y", "-loglevel", "error", "-i", output_path,
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                    "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                     converted_path,
                 ]
                 conversion = subprocess.run(command, capture_output=True, text=True)
@@ -195,8 +218,14 @@ with tab_demo:
             )
             progress_bar.progress(1.0)
         except Exception as exc:
+            traceback.print_exc()
             st.error(f"Помилка обробки: {exc}")
         finally:
+            if results is not None:
+                results.close()
+            results = None
+            model = None
+            gc.collect()
             if writer is not None:
                 writer.release()
             if capture is not None:
@@ -256,7 +285,8 @@ with tab_compare:
             try:
                 suffix = os.path.splitext(compare_file.name)[1].lower() or ".mp4"
                 with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    tmp.write(compare_file.getvalue())
+                    compare_file.seek(0)
+                    shutil.copyfileobj(compare_file, tmp, length=1024 * 1024)
                     compare_path = tmp.name
 
                 check = cv2.VideoCapture(compare_path)
@@ -280,19 +310,26 @@ with tab_compare:
                     count = 0
                     unique_ids = set()
                     start = time.perf_counter()
-                    for result in model.track(
+                    results = model.track(
                         compare_path,
                         classes=[0],
                         tracker=compare_tracker,
                         device=device,
                         stream=True,
                         verbose=False,
-                    ):
-                        count += 1
-                        if result.boxes.id is not None:
-                            unique_ids.update(result.boxes.id.int().cpu().tolist())
-                        if count >= compare_frames:
-                            break
+                        imgsz=640,
+                    )
+                    try:
+                        for result in results:
+                            count += 1
+                            if result.boxes.id is not None:
+                                unique_ids.update(result.boxes.id.int().cpu().tolist())
+                            if count >= compare_frames:
+                                break
+                    finally:
+                        results.close()
+                        del results, model
+                        gc.collect()
                     elapsed = time.perf_counter() - start
                     if count == 0:
                         raise ValueError("Не вдалося обробити жодного кадру.")
@@ -309,6 +346,7 @@ with tab_compare:
                 st.session_state.comparison_result = pd.DataFrame(rows)
                 status.success("Порівняння завершено!")
             except Exception as exc:
+                traceback.print_exc()
                 st.error(f"Помилка порівняння: {exc}")
             finally:
                 if compare_path and os.path.exists(compare_path):
